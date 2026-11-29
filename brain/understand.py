@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
 from config import settings
@@ -119,7 +120,20 @@ def _fill(template: str, **values: str) -> str:
     return _PLACEHOLDER.sub(lambda m: values.get(m.group(1), m.group(0)), template)
 
 
-async def _ask(client: Any, prompt: str, max_tokens: int = 4000) -> dict | None:
+def _log_usage(kind: str, resp: Any, choice: Any, ok: bool, ms: float) -> None:
+    """One INFO line per call with what it cost (the brain's calls are not in the per-turn observability record);
+    a response without ``usage`` logs what it has."""
+    u = getattr(resp, "usage", None)
+    details = getattr(u, "completion_tokens_details", None)
+    cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", None)
+    log.info("understand: usage kind=%s prompt=%s completion=%s reasoning=%s cached=%s finish=%s json=%s ms=%d",
+             kind, getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None),
+             getattr(details, "reasoning_tokens", None), cached, getattr(choice, "finish_reason", None),
+             "yes" if ok else "no", ms)
+
+
+async def _ask(client: Any, prompt: str, max_tokens: int = 4000, kind: str = "message") -> dict | None:
+    started = time.monotonic()
     try:
         resp = await client.chat.completions.create(
             model=settings.MODEL_NAME, messages=[{"role": "user", "content": prompt}], max_tokens=max_tokens)
@@ -129,6 +143,7 @@ async def _ask(client: Any, prompt: str, max_tokens: int = 4000) -> dict | None:
         log.warning("understand: LLM call failed: %s", exc)
         return None
     obj = _first_json(content)
+    _log_usage(kind, resp, choice, obj is not None, (time.monotonic() - started) * 1000)
     if obj is None:
         log.warning("understand: no JSON in reply (finish_reason=%s)", getattr(choice, "finish_reason", None))
     return obj
@@ -172,14 +187,15 @@ def _clean_turn(obj: dict, in_mind: list[dict]) -> dict:
 
 
 async def understand_turn(client: Any, user: str, reply: str, in_mind: list[dict],
-                          things: list[str] | None = None, user_name: str | None = None) -> dict | None:
+                          things: list[str] | None = None, user_name: str | None = None,
+                          kind: str = "turn") -> dict | None:
     """Classify a finished turn and link it to the items that were in mind; ``things`` are the existing thing
     labels its ``about`` should reuse (R28); ``user_name`` (L1 ``user_name``) is how the gist names the user (P3).
     None on any failure. A reasoning model needs room: 8000 tokens (R34)."""
     known = "\n".join(f"- {t}" for t in (things or [])[:30]) or "(niciunul)"
     prompt = _fill(TURN_PROMPT, in_mind=_mind_lines(in_mind), things=known, user=user or "", reply=reply or "",
                    name=(user_name or "").strip() or "utilizatorul")
-    obj = await _ask(client, prompt, max_tokens=8000)
+    obj = await _ask(client, prompt, max_tokens=8000, kind=kind)
     return None if obj is None else _clean_turn(obj, in_mind)
 
 

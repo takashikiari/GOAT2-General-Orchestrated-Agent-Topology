@@ -6,8 +6,9 @@ most and are the ones seen soonest, P4), understands each with the previous epis
 a neighbour with no gist yet is read by its cleaned raw text, fetched in the slice's one Chroma call (P4). It
 encodes it (rulings R3, R6, R22). Chroma and the LLM run outside
 ``brain.lock``; the lock is held only for DB reads/writes. An episode whose understanding fails is skipped for an
-hour (in-process), and after 3 failures not retried again in this process (R34), so one bad episode never blocks the
-slice. Nothing is ever deleted.
+hour, and after 3 failures not retried again (R34), so one bad episode never blocks the slice. The failures are
+kept in brain.sqlite (``understand_failures``), so a restart does not retry them all from zero. Nothing is ever
+deleted.
 """
 from __future__ import annotations
 
@@ -30,8 +31,6 @@ _RETRY_AFTER = 3600.0
 _MAX_FAILS = 3
 _RECENT = 24 * 3600.0
 _CHAT_WINDOW = 30 * 60.0  # no topic: the episodes of the same chat this long before are what was in mind
-_failed: dict[str, float] = {}
-_fails: dict[str, int] = {}
 _NEIGHBOUR_MAX = 160  # characters of a neighbour's raw text when it has no gist yet
 _PREFIX = re.compile(r"^\[[^\]]{0,40}\]\s*")
 
@@ -67,15 +66,21 @@ def _in_mind(db, chat_id, topic_id, ts: float) -> tuple[list[dict], list[str]]:
             encode.thing_labels(db, [r[0] for r in rows]))
 
 
-def _fail(eid: str) -> None:
-    _failed[eid] = time.time()
-    _fails[eid] = _fails.get(eid, 0) + 1
+def _record_failures(db, ids: list[str], now: float) -> None:
+    """One more failure for each episode, kept across restarts (rows only inserted or updated, never removed)."""
+    for eid in ids:
+        db.execute("INSERT INTO understand_failures (id, fails, last_at) VALUES (?, 1, ?) "
+                   "ON CONFLICT(id) DO UPDATE SET fails = fails + 1, last_at = excluded.last_at", (eid, now))
+    db.commit()
 
 
-def _pending(db, n: int) -> list[tuple]:
+def _pending(db, n: int, now: float) -> list[tuple]:
+    """The newest episodes not understood yet, without those given up (_MAX_FAILS) or failed within the hour."""
     return db.execute("SELECT n.id, n.chat_id, n.topic_id, n.ts FROM graph_nodes n WHERE n.kind = 'episode' "
                       "AND n.ts IS NOT NULL AND NOT EXISTS (SELECT 1 FROM episode_meta m WHERE m.id = n.id) "
-                      "ORDER BY n.ts DESC LIMIT ?", (n,)).fetchall()
+                      "AND NOT EXISTS (SELECT 1 FROM understand_failures f WHERE f.id = n.id "
+                      "AND (f.fails >= ? OR f.last_at > ?)) ORDER BY n.ts DESC LIMIT ?",
+                      (_MAX_FAILS, now - _RETRY_AFTER, n)).fetchall()
 
 
 async def encode_slice(brain, episodic, client, limit: int | None = None, user_name: str | None = None) -> int:
@@ -83,11 +88,8 @@ async def encode_slice(brain, episodic, client, limit: int | None = None, user_n
     is how the gists name the user, whatever the old turns call him (P3)."""
     limit = int(limit if limit is not None else _brain.MIND["encode_per_tick"])
     now = time.time()
-    for i in [i for i, t in _failed.items() if now - t >= _RETRY_AFTER and _fails.get(i, 0) < _MAX_FAILS]:
-        del _failed[i]
     async with brain.lock:
-        rows = await asyncio.to_thread(_pending, brain._db, limit + len(_failed))
-    rows = [r for r in rows if r[0] not in _failed][:limit]
+        rows = await asyncio.to_thread(_pending, brain._db, limit, now)
     if not rows:
         return 0
     async with brain.lock:  # each one's neighbours, read before the slice is encoded: they are older, so newest
@@ -97,22 +99,22 @@ async def encode_slice(brain, episodic, client, limit: int | None = None, user_n
     got = await asyncio.to_thread(episodic._get_collection().get,
                                   ids=list(dict.fromkeys([r[0] for r in rows] + bare)), include=["documents"])
     docs = dict(zip(got.get("ids") or [], got.get("documents") or []))
-    done = 0
+    done, failed = 0, []
     for eid, chat_id, topic_id, ts in rows:
         if not docs.get(eid):
-            _fail(eid)
+            failed.append(eid)
             continue
         user, reply = _split(docs[eid])
         mind, labels = minds[eid]
         mind = [it if it["text"] else {**it, "text": clean(docs.get(it["item"]) or "")[:_NEIGHBOUR_MAX]}
                 for it in mind]
         try:
-            u = await understand_turn(client, user, reply, mind, labels, user_name=user_name)
+            u = await understand_turn(client, user, reply, mind, labels, user_name=user_name, kind="backfill")
         except Exception as exc:  # noqa: BLE001
             log.warning("brain: backfill understand failed %s: %s: %s", eid, type(exc).__name__, exc)
             u = None
         if u is None:
-            _fail(eid)
+            failed.append(eid)
             continue
         if time.time() - ts > _RECENT:  # R3: old history never re-opens promises
             u = {**u, "opens": None, "closes": []}
@@ -122,11 +124,14 @@ async def encode_slice(brain, episodic, client, limit: int | None = None, user_n
                                                 time.time())
         except Exception as exc:  # noqa: BLE001 - one bad episode must not block the slice
             log.warning("brain: backfill encode failed %s: %s: %s", eid, type(exc).__name__, exc)
-            _fail(eid)
+            failed.append(eid)
             continue
         if wrote.get("superseded"):  # visible, so a wrong supersede can be spotted (brain.supersede.restore)
             log.info("brain: backfill %s superseded %s", eid, wrote["superseded"])
         done += 1
-    if done:
-        log.info("brain: backfill encoded=%d of %d", done, len(rows))
+    if failed:
+        async with brain.lock:
+            await asyncio.to_thread(_record_failures, brain._db, failed, time.time())
+    if done or failed:
+        log.info("brain: backfill encoded=%d of %d failed=%d", done, len(rows), len(failed))
     return done
