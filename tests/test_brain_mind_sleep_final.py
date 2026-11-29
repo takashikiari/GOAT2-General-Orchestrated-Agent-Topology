@@ -16,15 +16,25 @@ from brain.store import Brain
 from tests.test_brain_mind_sleep import _Ep
 
 
+def _open(tmp_path):
+    return Brain({**b._DEFAULTS, "enabled": True, "db_path": str(tmp_path / "brain.sqlite")})
+
+
 @pytest.fixture
 def brain(tmp_path):
-    ms._failed.clear()
-    ms._fails.clear()
-    br = Brain({**b._DEFAULTS, "enabled": True, "db_path": str(tmp_path / "brain.sqlite")})
+    br = _open(tmp_path)
     yield br
     br.close()
-    ms._failed.clear()
-    ms._fails.clear()
+
+
+def _an_hour_later(brain):
+    brain._db.execute("UPDATE understand_failures SET last_at = last_at - 3601")
+    brain._db.commit()
+
+
+def _fails(brain, eid):
+    row = brain._db.execute("SELECT fails FROM understand_failures WHERE id = ?", (eid,)).fetchone()
+    return row[0] if row else 0
 
 
 class _Linker:
@@ -78,15 +88,42 @@ def test_without_topic_only_the_last_half_hour_counts(brain):
     assert len(client.prompts) == 2 and not any("e1 — amintire" in p for p in client.prompts)
 
 
-def test_an_episode_failing_three_times_is_not_retried_in_this_process(brain):
+def test_an_episode_failing_three_times_is_not_retried(brain):
     docs = _seed(brain, 1, 0)
     client = _Linker(fail="salut 1")
     for _ in range(3):
         assert asyncio.run(ms.encode_slice(brain, _Ep(docs), client, 1)) == 0
-        ms._failed["e1"] = time.time() - 3601                     # an hour later
-    assert len(client.prompts) == 3 and ms._fails["e1"] == 3
-    assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Linker(), 1)) == 0
-    assert "e1" in ms._failed                                       # still remembered as given up, never retried
+        _an_hour_later(brain)
+    assert len(client.prompts) == 3 and _fails(brain, "e1") == 3
+    working = _Linker()
+    assert asyncio.run(ms.encode_slice(brain, _Ep(docs), working, 1)) == 0
+    assert working.prompts == []                                    # given up: never asked again
+
+
+def test_a_failed_episode_waits_an_hour(brain):
+    docs = _seed(brain, 1, 0)
+    assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Linker(fail="salut 1"), 1)) == 0
+    later = _Linker()
+    assert asyncio.run(ms.encode_slice(brain, _Ep(docs), later, 1)) == 0 and later.prompts == []
+    _an_hour_later(brain)
+    assert asyncio.run(ms.encode_slice(brain, _Ep(docs), later, 1)) == 1   # retried after the hour, and it worked
+
+
+def test_failures_survive_a_restart(tmp_path):
+    br = _open(tmp_path)
+    docs = _seed(br, 1, 0)
+    client = _Linker(fail="salut 1")
+    for _ in range(3):
+        asyncio.run(ms.encode_slice(br, _Ep(docs), client, 1))
+        _an_hour_later(br)
+    br.close()
+    again = _open(tmp_path)                                         # the bot restarted
+    try:
+        fresh = _Linker()
+        assert asyncio.run(ms.encode_slice(again, _Ep(docs), fresh, 1)) == 0
+        assert fresh.prompts == [] and _fails(again, "e1") == 3     # not retried from zero after the restart
+    finally:
+        again.close()
 
 
 def test_the_mind_tick_starts_one_backfill_and_returns_at_once(monkeypatch):

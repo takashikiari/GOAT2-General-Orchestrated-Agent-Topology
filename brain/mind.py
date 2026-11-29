@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS open_items (id TEXT PRIMARY KEY, chat_id TEXT, lane T
     closed_ts REAL, closed_by TEXT);
 CREATE TABLE IF NOT EXISTS fact_kind (key TEXT PRIMARY KEY, kind TEXT NOT NULL, classified_at REAL,
     value_hash TEXT);
+CREATE TABLE IF NOT EXISTS understand_failures (id TEXT PRIMARY KEY, fails INTEGER NOT NULL, last_at REAL NOT NULL);
 """
 
 

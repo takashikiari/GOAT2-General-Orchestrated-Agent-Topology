@@ -6,21 +6,11 @@ import json
 import time
 from types import SimpleNamespace
 
-import pytest
 
 from brain import brain as b
 from brain import graph as g
 from brain import mind_sleep as ms
 from brain.store import Brain
-
-
-@pytest.fixture(autouse=True)
-def _fresh_failures():
-    ms._failed.clear()
-    ms._fails.clear()
-    yield
-    ms._failed.clear()
-    ms._fails.clear()
 
 
 def _brain(tmp_path):
@@ -75,7 +65,6 @@ def test_backfill_encodes_newest_first_and_neighbours_have_text(tmp_path):
     """P4: the recent memories first; a neighbour in mind with no gist yet is read by its cleaned raw text, fetched
     in the same Chroma call as the slice."""
     brain = _brain(tmp_path)
-    ms._failed.clear()
     try:
         docs = _docs()
         docs["e3"] = "user: Mesaje noi pe canalul agent-coord x\nassistant: ok"
@@ -109,25 +98,23 @@ def test_backfill_names_the_user_in_the_understanding(tmp_path):
 
 def test_backfill_skips_encoded_and_retries_failed_later(tmp_path):
     brain = _brain(tmp_path)
-    ms._failed.clear()
     try:
         docs = _docs()
         _seed(brain, docs)
         assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Client(fail=("salut 3",)), 1)) == 0  # e3 fails
         assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Client(fail=("salut 3",)), 1)) == 1  # e3 skipped
         assert {r[0] for r in brain._db.execute("SELECT id FROM episode_meta")} == {"e2"}
-        ms._failed["e3"] = time.time() - 3601  # an hour later it is retried, newest first
+        brain._db.execute("UPDATE understand_failures SET last_at = last_at - 3601")  # an hour later:
+        brain._db.commit()                                                          # retried, newest first
         assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Client(), 1)) == 1
         assert {r[0] for r in brain._db.execute("SELECT id FROM episode_meta")} == {"e2", "e3"}
         assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Client(), 5)) == 1  # only e1 left; e2/e3 not redone
     finally:
-        ms._failed.clear()
         brain.close()
 
 
 def test_encode_failure_skips_that_episode_and_continues(tmp_path, monkeypatch):
     brain = _brain(tmp_path)
-    ms._failed.clear()
     try:
         docs = _docs()
         _seed(brain, docs)
@@ -140,9 +127,8 @@ def test_encode_failure_skips_that_episode_and_continues(tmp_path, monkeypatch):
         monkeypatch.setattr(ms.encode, "encode", flaky)
         assert asyncio.run(ms.encode_slice(brain, _Ep(docs), _Client(), 3)) == 2
         assert {r[0] for r in brain._db.execute("SELECT id FROM episode_meta")} == {"e2", "e3"}
-        assert "e1" in ms._failed
+        assert brain._db.execute("SELECT fails FROM understand_failures WHERE id='e1'").fetchone() == (1,)
     finally:
-        ms._failed.clear()
         brain.close()
 
 
@@ -154,7 +140,6 @@ def _recent_seed(brain, docs):
 
 def test_recent_episode_keeps_opens_and_digest_is_lane_channel(tmp_path):
     brain = _brain(tmp_path)
-    ms._failed.clear()
     try:
         docs = {"e1": "[2026-11-21T10:00:00+02:00] user: salut\nassistant: ok",
                 "e2": "[2026-11-21T10:01:00+02:00] user: Mesaje noi pe canalul agent-coord x\nassistant: ok"}
@@ -163,7 +148,6 @@ def test_recent_episode_keeps_opens_and_digest_is_lane_channel(tmp_path):
         rows = dict(brain._db.execute("SELECT id, lane FROM open_items").fetchall())
         assert rows == {"open:e1": "human", "open:e2": "channel"}
     finally:
-        ms._failed.clear()
         brain.close()
 
 
