@@ -239,12 +239,18 @@ def build_app(registry: ServiceRegistry, *, post_init=None, post_shutdown=None) 
         orchestrator loop instead of a raw Telegram push - mirrors
         _on_dag_complete above. Without this, GOAT never actually "read" or
         remembered coordination activity; it only knew about it if asked
-        directly (2026-08-25 finding)."""
+        directly (2026-08-25 finding). Routed by cost (telegram_interface/_coord_route.py, 2026-11-29): alerts as
+        written, reports in one short call, the full turn only when a message asks GOAT something."""
         if not admin_chat_id:
             return
+        from telegram_interface import _coord_route as route
         from telegram_interface._coord_poller import format_digest, retrieval_text
-        synthetic = format_digest(messages)
         async with _chat_locks[admin_chat_id]:
+            messages = await route.route(messages, llm=registry.llm_client, layers=layers, notify=notify,
+                                         chat_id=admin_chat_id)
+            if not messages:  # alerts and reports handled without the full turn
+                return
+            synthetic = format_digest(messages)  # it asks GOAT something: the full turn, as before
             try:
                 injected: list = []
                 # lane="channel": agent-coord digests share Laris's chat_id but keep their own thread state.
